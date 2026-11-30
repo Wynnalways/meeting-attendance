@@ -1,0 +1,1 @@
+ALTER TABLE `meetings` ADD `meeting_id` text DEFAULT '' NOT NULL;
