@@ -1,38 +1,49 @@
 # Meeting Attendance
 
-English meeting registration with no participant or organizer account required.
+Soft lavender meeting management, public QR check-in, organizer accounts, and administrator approval.
 
-1. Open the website and select **Create Meeting**.
-2. Save the private management link using **Copy Private Management Link**.
-3. Share only the check-in link or QR code with attendees.
-4. Use the management link to correct entries, add participants, close check-in, and export Word or Excel.
+Website: https://wynnalways.github.io/meeting-attendance/
 
-Each newly created meeting has its own management key. The key stays in the management link's fragment and is sent to the API in a request header. Only a hash is stored on the server. A check-in link cannot read the participant list, edit a meeting, or export records. Links created or opened on this browser are remembered on this browser. Save the private link to use another computer or recover access after clearing browser data.
+## For organizers
 
-## Hosting
+1. Open the website and select **Request Access**.
+2. Register an independent account and contact Wynn for approval. No GitHub, ChatGPT or Microsoft 365 account is required.
+3. After approval, sign in and select **Create Meeting**.
+4. Share the check-in link or QR code with attendees.
+5. Sign in to edit the meeting, add/correct attendees, close check-in or export Word/Excel.
 
-- **GitHub Pages website:** https://wynnalways.github.io/meeting-attendance/
-- **Repository:** https://github.com/Wynnalways/meeting-attendance
-- **Static interface:** docs/; publish from branch main, folder /docs.
-- **Shared API, D1 database, QR generation, Word and Excel export:** existing Sites backend at https://wynn-meeting-attendance.cometantelope1.chatgpt.site . GitHub Pages does not run the backend or store attendance submissions.
-- **Backend source:** server/. It is an archive of the application code, without its original hosting identity, credentials, or runtime data. Deploying it on another service requires a Worker-compatible server and a D1 binding named DB, the SQL migrations, and an updated API origin/CORS allowlist.
+Organizers can access only their own meetings. Attendees do not sign in. The administrator can approve, decline and disable organizer accounts and oversee all meetings. Existing check-in tokens are preserved.
 
-No real attendance database or management keys are included in this repository. Existing historical meetings retain their original owner authorization and are not made public by the new creation flow.
+You can bookmark the website or create a desktop shortcut through your browser.
 
-## Rebuild the static interface
+## Administrator
 
-With Node.js installed, set ATTENDANCE_API_ORIGIN to the backend HTTPS origin, then run:
+The administrator login name is **wynn**. Initial password setup is performed through a private one-time setup link, provided separately. No password or setup token is in this repository. Once an administrator exists, setup cannot be reclaimed through that link. Passwords have a per-account salt, PBKDF2-SHA256 and a secret server-side pepper. Sessions expire after 12 hours; disabling an account or changing its password revokes sessions.
+
+Old private management links are no longer an alternative to sign-in. An approved account that holds a valid legacy link can associate that meeting with its account. The site administrator retains access to historical meetings.
+
+## Hosting and network access
+
+- GitHub Pages hosts the static interface from **main /docs**.
+- The existing backend at https://wynn-meeting-attendance.cometantelope1.chatgpt.site supplies the D1 database, account approval, QR generation and document exports.
+- GitHub Pages cannot run the backend. The server code is archived under **server/** without the original hosting identity or runtime data.
+- The app has no Wi-Fi SSID allowlist. If a company Wi-Fi or mobile network cannot reach GitHub Pages or the backend domain, application code cannot override that network restriction. The operator needs to resolve domain reachability with the network administrator or arrange an accessible hosting endpoint.
+- Anonymous check-in remains public. Organizer registration never automatically grants permission to create or export meetings.
+
+## Build and deploy
+
+Set ATTENDANCE_API_ORIGIN to the backend HTTPS origin, then run:
 
     node tools/build-pages.mjs server docs
 
-The API currently permits the GitHub Pages origin above. If the repository name or account changes, update the frontend origin, the allowed QR frontend URL, and backend CORS policy together.
+The backend requires a Worker-compatible host, a D1 binding named DB and the SQL migrations in server/drizzle. Configure AUTH_PASSWORD_PEPPER as a secret and preserve its value across deployments; replacing it makes existing password hashes unusable. Configure ORGANIZER_SETUP_TOKEN as a separate secret for initial setup. Neither value belongs in source code or frontend assets. The original Sites authentication remains available only for its existing trusted site-owner boundary.
 
-## Export template
+The approved Word template and its filling code remain in server/app/record-template.ts and server/app/template-export.ts. They are unchanged by this UI update. Training records support Trainer; Word excludes check-in time and Excel includes it.
 
-The approved Word template is embedded in server/app/record-template.ts. Its original package/styles are filled by server/app/template-export.ts. The migration preserves these files unchanged. Training meetings include Trainer after Meeting Chair. Word omits check-in times; Excel includes them.
+## Validation
 
-## Access verification
+    node tools/verify-organizer-approval.mjs server
 
-    node tools/verify-link-access.mjs server
+The account test uses an isolated in-memory SQLite database. It verifies administrator setup, pending applications, approval, organizer isolation, administrator access, public check-in, revoked sessions and protected exports. UI testing used temporary local data, never production test attendees.
 
-This uses an isolated in-memory database and checks anonymous creation, hashed keys, cross-meeting isolation, protected exports, duplicate check-ins, closure, manual additions and CORS. It does not create test records in the production database.
+The welcome illustration was created for this project using the built-in ImageGen tool and is included in docs/assets and server/public/assets. Production secrets, real attendance records, caches and node_modules are excluded from the source archive.

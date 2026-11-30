@@ -1,5 +1,6 @@
 import {env} from 'cloudflare:workers';
 import {getChatGPTUser} from './chatgpt-auth';
+import {accountFromRequest,authAction} from './organizer-auth';
 import QRCode from 'qrcode';
 import {exportsFor,recordPreview} from './exports';
 import {rootHTML,checkinHTML} from './templates';
@@ -19,14 +20,14 @@ async function linkOwner(key:string){
  return 'link:'+Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,'0')).join('');
 }
 export async function authorize(req?:Request){
- const key=req?.headers.get('X-Meeting-Key');
- if(key)return {userId:await linkOwner(key),displayName:'Meeting organizer',linkAccess:true};
+ const account=req?await accountFromRequest(req):null;
+ if(account)return account;
  const user=await getChatGPTUser();if(!user)fail('Sign in to manage meetings.',401);
  let owner=await setting('owner_id',null);
  if(!owner&&(env as any).ALLOW_OWNER_SETUP==='1'){
   await db().prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').bind('owner_id',JSON.stringify(user!.userId)).run();owner=await setting('owner_id',null);
  }
- if(owner!==user!.userId)fail('Only the meeting organizer can access this workspace.',403);return user!;
+ if(owner!==user!.userId)fail('Only the meeting organizer can access this workspace.',403);return {...user!,role:'admin',account:false};
 }
 function text(d:any,k:string,required=false,limit=200){const v=typeof d[k]==='string'?d[k].trim():d[k]===undefined?'':String(d[k]);if(required&&!v)fail(k.replaceAll('_',' ')+' is required.');if(v.length>limit)fail(k+' is too long.');return v}
 function meetingInput(d:any,old?:any){
@@ -64,7 +65,7 @@ async function body(req:Request){
 export async function handle(req:Request){
  const origin=req.headers.get('Origin');
  const allowed=origin==='https://wynnalways.github.io'||origin===new URL(req.url).origin;
- if(req.method==='OPTIONS')return new Response(null,{status:allowed?204:403,headers:allowed?{'Access-Control-Allow-Origin':origin!,'Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, X-Attendance-App, X-Meeting-Key','Vary':'Origin'}:{}});
+ if(req.method==='OPTIONS')return new Response(null,{status:allowed?204:403,headers:allowed?{'Access-Control-Allow-Origin':origin!,'Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, X-Attendance-App, X-Meeting-Key, Authorization','Vary':'Origin'}:{}});
  const response=await handleInternal(req);
  if(allowed&&origin){response.headers.set('Access-Control-Allow-Origin',origin);response.headers.set('Access-Control-Expose-Headers','Content-Disposition');response.headers.set('Vary','Origin');}
  return response;
@@ -72,32 +73,37 @@ export async function handle(req:Request){
 async function handleInternal(req:Request){
  try{
  const url=new URL(req.url),path=url.pathname,method=req.method;
+ if(path.startsWith('/api/auth/'))return await authAction(req,method==='POST'?await body(req):{});
  if(path==='/api/health')return reply({ok:true,app:'Meeting Attendance Online',version:'1.0'});
  const pub=path.match(/^\/api\/checkin\/([A-Za-z0-9_-]{20,80})$/);
  if(pub){const m=await db().prepare('SELECT id,subject,date,start,end,closed FROM meetings WHERE token=?').bind(pub[1]).first<any>();if(!m)fail('This meeting link is no longer available.',404);if(method==='GET')return reply({...m,companies:COMPANIES,departments:await setting('departments',DEPARTMENTS)});return reply(await add(m.id,await body(req),'Offline QR'))}
  if(!path.startsWith('/api/admin')&&path!=='/api/create')fail('Page not found.',404);
  if(path==='/api/admin/config'&&method==='GET')return reply({base_url:url.origin,companies:COMPANIES,departments:await setting('departments',DEPARTMENTS)});
- if(path==='/api/create'&&method==='POST')return await createMeeting(req);
+ if(path==='/api/create'&&method==='POST')return await createMeeting(req,await authorize(req));
  let user:any;
  try{user=await authorize(req)}catch(e:any){if(path==='/api/admin/meetings'&&method==='GET'&&e.status===401)return reply([]);throw e}
  const owner=user.userId;
+ if(path==='/api/admin/claim'&&method==='POST'){
+  const data=await body(req),id=text(data,'meeting_id',true),key=text(data,'key',true,64),m=await getMeeting(id);
+  if(m.owner_id!==await linkOwner(key))fail('This management link cannot be linked to your account.',403);
+  await db().prepare('UPDATE meetings SET owner_id=? WHERE id=? AND owner_id=?').bind(owner,id,m.owner_id).run();return reply({ok:true,id});
+ }
  if(path==='/api/admin/status')return reply({initialized:true,user:user.displayName});
  if(path==='/api/admin/config'){
-  if(user.linkAccess)fail('Department settings belong to the site owner.',403);
+  if(user.role!=='admin')fail('Department settings belong to the site owner.',403);
   const d=await body(req);if(!Array.isArray(d.departments)||!d.departments.length||d.departments.length>100)fail('Provide 1 to 100 departments.');
   const list=d.departments.map((v:any)=>text({value:v},'value',true,100));if(new Set(list.map(normal)).size!==list.length)fail('Department names must be unique.');
   await db().prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').bind('departments',JSON.stringify(list)).run();
   return reply({companies:COMPANIES,departments:list});
  }
  if(path==='/api/admin/meetings'){
-  if(method==='GET'){const r=await db().prepare('SELECT m.*,(SELECT COUNT(*) FROM attendance a WHERE a.meeting_id=m.id) AS count FROM meetings m WHERE m.owner_id=? ORDER BY created DESC').bind(owner).all();return reply(r.results)}
-  if(user.linkAccess)fail('Use Create Meeting to create a separate meeting.',403);
+  if(method==='GET'){const sql='SELECT m.*,(SELECT COUNT(*) FROM attendance a WHERE a.meeting_id=m.id) AS count FROM meetings m'+(user.role==='admin'?'':' WHERE m.owner_id=?')+' ORDER BY created DESC';const query=db().prepare(sql);const r=await (user.role==='admin'?query:query.bind(owner)).all();return reply(r.results)}
   const d=meetingInput(await body(req)),id='MTG-'+d.date.slice(0,4)+'-'+crypto.randomUUID().slice(0,8).toUpperCase(),token=crypto.randomUUID().replace(/-/g,'')+crypto.randomUUID().replace(/-/g,'');
   await db().prepare('INSERT INTO meetings(id,meeting_id,owner_id,token,subject,date,start,end,location,organizer,chair,contents,invited,remarks,closed,created,meeting_type,trainer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id,d.meeting_id,owner,token,d.subject,d.date,d.start,d.end,d.location,d.organizer,d.chair,d.contents,d.invited,d.remarks,0,stamp(),d.meeting_type,d.trainer).run();return reply({id},201)
  }
  const mt=path.match(/^\/api\/admin\/meetings\/([A-Za-z0-9-]+)(?:\/(close|manual|delete|qr|xlsx|pdf|docx|record|participants)(?:\/([a-f0-9-]+)(?:\/(delete))?)?)?$/);
- if(mt){const [,mid,action,pid,remove]=mt;let m=await getMeeting(mid,owner);
-  if(!action){if(method==='POST'){const d=meetingInput(await body(req),m);await db().prepare('UPDATE meetings SET meeting_id=?,subject=?,date=?,start=?,end=?,location=?,organizer=?,chair=?,contents=?,invited=?,remarks=?,meeting_type=?,trainer=? WHERE id=? AND owner_id=?').bind(d.meeting_id,d.subject,d.date,d.start,d.end,d.location,d.organizer,d.chair,d.contents,d.invited,d.remarks,d.meeting_type,d.trainer,mid,owner).run();m=await getMeeting(mid,owner)}return reply({...m,attendance:await attendees(mid),checkin_url:url.origin+'/checkin/'+m.token})}
+ if(mt){const [,mid,action,pid,remove]=mt;let m=await getMeeting(mid,user.role==='admin'?undefined:owner);
+  if(!action){if(method==='POST'){const d=meetingInput(await body(req),m);await db().prepare('UPDATE meetings SET meeting_id=?,subject=?,date=?,start=?,end=?,location=?,organizer=?,chair=?,contents=?,invited=?,remarks=?,meeting_type=?,trainer=? WHERE id=? AND owner_id=?').bind(d.meeting_id,d.subject,d.date,d.start,d.end,d.location,d.organizer,d.chair,d.contents,d.invited,d.remarks,d.meeting_type,d.trainer,mid,m.owner_id).run();m=await getMeeting(mid,user.role==='admin'?undefined:owner)}return reply({...m,attendance:await attendees(mid),checkin_url:url.origin+'/checkin/'+m.token})}
   if(action==='close'&&method==='POST'){const d=await body(req);if(typeof d.closed!=='boolean')fail('Invalid check-in status.');await db().prepare('UPDATE meetings SET closed=? WHERE id=?').bind(d.closed?1:0,mid).run();return reply({ok:true})}
   if(action==='manual'&&method==='POST')return reply(await add(mid,await body(req),'Manual'));
   if(action==='delete'&&method==='POST'){if((await body(req)).confirm!==true)fail('Confirm meeting deletion.');await db().batch([db().prepare('DELETE FROM attendance WHERE meeting_id=?').bind(mid),db().prepare('DELETE FROM meetings WHERE id=?').bind(mid)]);return reply({ok:true})}
@@ -117,9 +123,9 @@ async function handleInternal(req:Request){
  }catch(e:any){if(!e.status)console.error(e.name,e.message);return reply({error:e.status?e.message:'Unable to complete the request. Please try again.'},e.status||500)}
 }
 
-async function createMeeting(req:Request){
- const d=meetingInput(await body(req)),key=crypto.randomUUID().replace(/-/g,'')+crypto.randomUUID().replace(/-/g,''),owner=await linkOwner(key);
+async function createMeeting(req:Request,user:any){
+ const d=meetingInput(await body(req)),owner=user.userId;
  const id='MTG-'+d.date.slice(0,4)+'-'+crypto.randomUUID().slice(0,8).toUpperCase(),token=crypto.randomUUID().replace(/-/g,'')+crypto.randomUUID().replace(/-/g,'');
  await db().prepare('INSERT INTO meetings(id,meeting_id,owner_id,token,subject,date,start,end,location,organizer,chair,contents,invited,remarks,closed,created,meeting_type,trainer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id,d.meeting_id,owner,token,d.subject,d.date,d.start,d.end,d.location,d.organizer,d.chair,d.contents,d.invited,d.remarks,0,stamp(),d.meeting_type,d.trainer).run();
- return reply({id,management_key:key},201);
+ return reply({id},201);
 }

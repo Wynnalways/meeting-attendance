@@ -15,7 +15,7 @@ const { rootHTML, checkinHTML } = await import('data:text/javascript;base64,' + 
 await fs.mkdir(output, { recursive: true });
 const boot = `<script>window.ATTENDANCE_API_ORIGIN=${JSON.stringify(new URL(backend).origin)};</script><script src="./connection.js" defer></script>`;
 function html(value) {
-  return value.replace('<head>','<head><meta name="referrer" content="no-referrer">').replace(/(href|src)="\/(attendance.css|organizer.js|checkin.js|notice-parser.js)"/g, '$1="./$2"')
+  return value.replace('<head>','<head><meta name="referrer" content="no-referrer">').replace(/(href|src)="\/(attendance.css|organizer.js|checkin.js|notice-parser.js|auth-ui.js|assets\/[^"\s]+)"/g, '$1="./$2"')
     .replace('</head>', boot + '</head>')
     .replace(/<a href="\/signout-with-chatgpt[^<]*<\/a>/, '')
     .replace('Keep the organizer workspace and its exports private.', 'Share the check-in link with participants.');
@@ -25,9 +25,10 @@ function reorder(value) {
   return value.replace(/<script src="\.\/(organizer|checkin)\.js" defer><\/script>/, (script) => boot + script)
     .replace(boot + '</head>', '</head>');
 }
-await fs.writeFile(path.join(output, 'index.html'), reorder(html(rootHTML)));
-await fs.writeFile(path.join(output, 'checkin.html'), reorder(html(checkinHTML)));
-for (const name of ['attendance.css', 'organizer.js', 'checkin.js', 'notice-parser.js']) {
+const version=value=>value.replace(/(href|src)="\.\/(attendance.css|organizer.js|checkin.js|notice-parser.js|auth-ui.js)"/g,'$1="./$2?v=soft-approval-1"');
+await fs.writeFile(path.join(output, 'index.html'), version(reorder(html(rootHTML))));
+await fs.writeFile(path.join(output, 'checkin.html'), version(reorder(html(checkinHTML))));
+for (const name of ['attendance.css', 'organizer.js', 'checkin.js', 'notice-parser.js', 'auth-ui.js']) {
   let value = await fs.readFile(path.join(source, 'public', name), 'utf8');
   if (name === 'organizer.js') {
     value = value.replace("const base=id=>'/api/admin/meetings/'+id", "const base=id=>window.ATTENDANCE_API_ORIGIN+'/api/admin/meetings/'+id");
@@ -37,6 +38,7 @@ for (const name of ['attendance.css', 'organizer.js', 'checkin.js', 'notice-pars
   }
   await fs.writeFile(path.join(output, name), value);
 }
+await fs.cp(path.join(source,'public/assets'),path.join(output,'assets'),{recursive:true});
 await fs.writeFile(path.join(output, 'connection.js'), `// Shared API connection. No credentials or attendance records are stored here.
 (() => {
   const originalFetch = window.fetch.bind(window);
